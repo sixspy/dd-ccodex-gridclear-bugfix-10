@@ -206,6 +206,56 @@ CREATE TABLE IF NOT EXISTS row_locks(
   acquired_at TEXT NOT NULL,
   ttl_seconds INTEGER NOT NULL DEFAULT 300
 );
+
+-- gridclear-bugfix-10：申报曲线版本（只进版本号，回退生成 rollback 新版本）
+CREATE TABLE IF NOT EXISTS curve_versions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  period_id INTEGER NOT NULL,
+  version_no INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  based_on_version INTEGER,
+  status TEXT NOT NULL DEFAULT 'active',
+  point_count INTEGER NOT NULL DEFAULT 0,
+  points_json TEXT NOT NULL,
+  change_reason TEXT,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(period_id, version_no),
+  FOREIGN KEY(period_id) REFERENCES delivery_periods(id)
+);
+
+-- gridclear-bugfix-10：曲线版本号 ↔ 出清缓存世代对齐台账
+CREATE TABLE IF NOT EXISTS curve_cache_state(
+  period_id INTEGER PRIMARY KEY,
+  official_curve_version INTEGER NOT NULL DEFAULT 0,
+  cache_generation INTEGER NOT NULL DEFAULT 0,
+  served_generation INTEGER NOT NULL DEFAULT 0,
+  served_curve_version INTEGER NOT NULL DEFAULT 0,
+  cache_status TEXT NOT NULL DEFAULT 'cold',
+  cache_points_count INTEGER NOT NULL DEFAULT 0,
+  fingerprint TEXT,
+  last_invalidated_at TEXT,
+  last_invalidated_by TEXT,
+  last_aligned_at TEXT,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(period_id) REFERENCES delivery_periods(id)
+);
+
+-- gridclear-bugfix-10：曲线回退单（幂等键唯一，回退与缓存失效同事务落账）
+CREATE TABLE IF NOT EXISTS curve_rollback_orders(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  period_id INTEGER NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  target_version INTEGER NOT NULL,
+  from_version INTEGER NOT NULL,
+  new_version INTEGER NOT NULL,
+  cache_generation INTEGER NOT NULL,
+  actor TEXT NOT NULL,
+  reason TEXT,
+  status TEXT NOT NULL DEFAULT 'committed',
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(period_id) REFERENCES delivery_periods(id)
+);
 """
 
 
@@ -385,6 +435,52 @@ def seed_gate_rows(conn: sqlite3.Connection) -> None:
         )
 
 
+def seed_curve_versions(conn: sqlite3.Connection) -> None:
+    """gridclear-bugfix-10：把夹具报价段快照为曲线基线 v1，并初始化缓存世代台账。
+
+    幂等：已有曲线版本的时段只补缓存台账行（旧库平滑升级）。
+    """
+    periods = conn.execute("SELECT id FROM delivery_periods ORDER BY id").fetchall()
+    ts = now_iso()
+    for p in periods:
+        pid = p["id"]
+        has_version = conn.execute(
+            "SELECT 1 FROM curve_versions WHERE period_id=? LIMIT 1", (pid,)
+        ).fetchone()
+        if not has_version:
+            bid_rows = conn.execute(
+                """SELECT unit_code, segment_no, price_yuan_mwh, quantity_mwh
+                   FROM bid_segments WHERE period_id=?
+                   ORDER BY unit_code, segment_no""",
+                (pid,),
+            ).fetchall()
+            if bid_rows:
+                points = [dict(r) for r in bid_rows]
+                conn.execute(
+                    """INSERT INTO curve_versions(period_id,version_no,kind,based_on_version,
+                           status,point_count,points_json,change_reason,created_by,created_at)
+                       VALUES (?,1,'baseline',NULL,'active',?,?, '夹具基线曲线初始化快照','system',?)""",
+                    (pid, len(points), json.dumps(points, ensure_ascii=False), ts),
+                )
+        state = conn.execute(
+            "SELECT period_id FROM curve_cache_state WHERE period_id=?", (pid,)
+        ).fetchone()
+        if not state:
+            active = conn.execute(
+                "SELECT version_no FROM curve_versions WHERE period_id=? AND status='active' "
+                "ORDER BY version_no DESC LIMIT 1",
+                (pid,),
+            ).fetchone()
+            version_no = int(active["version_no"]) if active else 0
+            conn.execute(
+                """INSERT INTO curve_cache_state(period_id,official_curve_version,cache_generation,
+                       served_generation,served_curve_version,cache_status,cache_points_count,
+                       fingerprint,updated_at)
+                   VALUES (?,?,?,0,0,'cold',0,NULL,?)""",
+                (pid, version_no, version_no, ts),
+            )
+
+
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
@@ -393,6 +489,7 @@ def init_db() -> None:
         seed_participants_and_units(conn)
         seed_bids(conn)
         seed_gate_rows(conn)
+        seed_curve_versions(conn)
         conn.commit()
 
 

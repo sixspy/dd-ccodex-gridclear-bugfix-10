@@ -10,6 +10,7 @@ from audit_svc import router as audit_router
 from auth import router as auth_router
 from clearing_svc import router as clearing_router
 from congestion_svc import router as congestion_router
+from curve_svc import router as curve_router
 from db import FRONTEND, PRODUCT_META, dashboard_stats, init_db
 from gates_svc import router as gates_router
 from imbalance_svc import router as imbalance_router
@@ -33,6 +34,7 @@ app.add_middleware(
 for r in (
     auth_router,
     market_router,
+    curve_router,
     gates_router,
     clearing_router,
     snapshots_router,

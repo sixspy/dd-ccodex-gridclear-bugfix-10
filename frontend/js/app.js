@@ -102,6 +102,25 @@ createApp({
     const participantRows = ref([]);
     const auditRows = ref([]);
     const stubErr = ref("");
+    // gridclear-bugfix-10：曲线版本 ↔ 出清缓存世代（按时段）
+    const curveCacheMap = ref({});
+    const curveReason = ref("");
+    const curveVerify = ref("");
+    const auditActionFilter = ref("全部");
+    const auditActionOptions = [
+      "全部",
+      "曲线回退",
+      "发布曲线版本",
+      "曲线缓存失效",
+      "曲线缓存重建",
+      "曲线缓存核对",
+      "回退互斥争用",
+      "回退重复拦截",
+      "跑出清",
+      "关申报闸",
+      "封存出清快照",
+      "正式结算入账",
+    ];
     const bidForm = ref({
       unit_code: "U-GAS-04",
       segment_no: 2,
@@ -170,6 +189,10 @@ createApp({
         .reduce((s, r) => s + Number(r.energy_mwh), 0)
         .toFixed(2)
     );
+    const filteredAuditRows = computed(() => {
+      if (auditActionFilter.value === "全部") return auditRows.value;
+      return auditRows.value.filter((a) => a.action === auditActionFilter.value);
+    });
 
     function flashOk(msg) {
       actionOk.value = msg;
@@ -224,12 +247,14 @@ createApp({
         loadParticipants(),
         loadAudits(),
         loadRuns(),
+        loadAllCurveStatus(),
       ]);
     }
 
     async function loadPeriodBoard() {
       if (!selectedPeriod.value) return;
       board.value = await api.dashboard(selectedPeriod.value);
+      await loadCurveStatus(selectedPeriod.value);
     }
     async function loadRuns() {
       clearingRuns.value = (await api.runs()).items;
@@ -237,6 +262,139 @@ createApp({
     async function loadBids() {
       if (!selectedPeriod.value) return;
       bids.value = (await api.bids(selectedPeriod.value)).items;
+    }
+
+    // ---- gridclear-bugfix-10：曲线版本 / 缓存世代链前端状态 ----
+    async function loadCurveStatus(pid) {
+      if (!pid) return;
+      try {
+        const data = await api.curveStatus(pid);
+        curveCacheMap.value = { ...curveCacheMap.value, [pid]: data };
+      } catch (e) {
+        // 状态加载失败不阻塞其它页签；徽章保持未知态
+        curveCacheMap.value = { ...curveCacheMap.value, [pid]: null };
+      }
+    }
+    async function loadAllCurveStatus() {
+      if (!periods.value.length) return;
+      const results = await Promise.all(
+        periods.value.map((p) => api.curveStatus(p.id).catch(() => null))
+      );
+      const map = {};
+      results.forEach((data, i) => {
+        if (data) map[periods.value[i].id] = data;
+      });
+      curveCacheMap.value = map;
+    }
+    function onBidPeriodChange() {
+      loadBids();
+      loadCurveStatus(selectedPeriod.value);
+    }
+    function curveEntry(pid) {
+      return curveCacheMap.value[pid] || null;
+    }
+    function curveBadgeClass(pid) {
+      const d = curveEntry(pid);
+      if (!d || !d.cache) return "cc-badge bad";
+      if (d.cache.aligned) return "cc-badge ok";
+      return d.cache.cache_status === "invalidated" ? "cc-badge warn" : "cc-badge bad";
+    }
+    function cacheGateClass(pid) {
+      const d = curveEntry(pid);
+      if (!d || !d.cache) return "gate-bad";
+      if (d.cache.aligned) return "gate-ok";
+      return d.cache.cache_status === "invalidated" ? "gate-warn" : "gate-bad";
+    }
+    function curveBadgeText(pid) {
+      const d = curveEntry(pid);
+      if (!d || !d.cache) return "缓存状态未知";
+      const c = d.cache;
+      if (c.aligned) return `已对齐 v${c.served_curve_version}/gen${c.cache_generation}`;
+      if (c.cache_status === "invalidated")
+        return `旧点已清·待重建 v${d.active_version ? d.active_version.version_no : "?"}/gen${c.cache_generation}`;
+      return "缓存冷启动·未对齐";
+    }
+    function curveKindText(kind) {
+      return { baseline: "基线", amend: "申报修订", rollback: "回退" }[kind] || kind || "—";
+    }
+    function ledgerCacheText(pid) {
+      const d = curveEntry(pid);
+      if (!d || !d.cache) return "曲线缓存状态未知";
+      const c = d.cache;
+      return `曲线 v${d.active_version ? d.active_version.version_no : "—"} · 缓存 gen${c.cache_generation} · ${
+        c.aligned ? "世代对齐" : c.cache_status === "invalidated" ? "已失效待对齐" : "未对齐"
+      }`;
+    }
+    function runCacheLabel(row) {
+      try {
+        const p = typeof row.payload_json === "string" ? JSON.parse(row.payload_json) : row.payload_json;
+        const c = p && p.cache;
+        if (!c) return "—";
+        return `v${c.curve_version}/g${c.cache_generation}${c.aligned ? "✓" : "✗"}`;
+      } catch (e) {
+        return "—";
+      }
+    }
+    function auditRowClass(action) {
+      if (["曲线回退", "发布曲线版本"].includes(action)) return "act-curve";
+      if (["曲线缓存失效", "曲线缓存重建", "曲线缓存核对"].includes(action)) return "act-cache";
+      if (["回退互斥争用", "回退重复拦截"].includes(action)) return "act-conflict";
+      return "";
+    }
+    async function publishCurveVersion() {
+      try {
+        const r = await api.publishCurve(
+          selectedPeriod.value,
+          curveReason.value || "申报曲线页发布新版本"
+        );
+        flashOk(`曲线已发布 v${r.version_no}，缓存世代同步失效至 gen${r.cache.cache_generation}`);
+        curveReason.value = "";
+        await Promise.all([loadAllCurveStatus(), loadBids(), loadRuns()]);
+      } catch (e) {
+        flashErr(e);
+      }
+    }
+    async function doRollbackCurve() {
+      try {
+        const r = await api.rollbackCurve(selectedPeriod.value, {
+          target_version: null,
+          reason: curveReason.value || "申报曲线页发起回退（同事务清缓存）",
+        });
+        flashOk(
+          `已回退至 v${r.target_version}（正式新版本 v${r.new_version}），缓存同事务失效 gen${r.cache.cache_generation}`
+        );
+        curveReason.value = "";
+        curveVerify.value = "";
+        await Promise.all([loadAllCurveStatus(), loadBids(), loadRuns(), loadAudits(), loadPeriodBoard()]);
+      } catch (e) {
+        flashErr(e);
+        await loadAllCurveStatus();
+      }
+    }
+    async function verifyCurveCache() {
+      try {
+        const r = await api.verifyCurveCache(selectedPeriod.value);
+        const failed = Object.entries(r.checks || {})
+          .filter(([, v]) => !v)
+          .map(([k]) => k);
+        curveVerify.value = r.ok
+          ? `核对通过：曲线 v${r.official.curve_version} 与缓存 gen${r.cache_generation} 对齐`
+          : `核对未过（${r.verdict}）：${failed.join("、") || "未知项"}；正式出清闸门已拦截`;
+        flashOk(curveVerify.value);
+        await loadAllCurveStatus();
+      } catch (e) {
+        flashErr(e);
+      }
+    }
+    async function rebuildCurveCache() {
+      try {
+        const r = await api.rebuildCurveCache(selectedPeriod.value);
+        flashOk(`出清缓存已按正式曲线重建：v${r.curve_version}/gen${r.cache_generation} 对齐`);
+        curveVerify.value = "";
+        await loadAllCurveStatus();
+      } catch (e) {
+        flashErr(e);
+      }
     }
     async function loadLedger() {
       ledger.value = (await api.ledger()).items;
@@ -406,7 +564,27 @@ createApp({
       units,
       participantRows,
       auditRows,
+      filteredAuditRows,
+      auditActionFilter,
+      auditActionOptions,
+      auditRowClass,
       stubErr,
+      curveCacheMap,
+      curveReason,
+      curveVerify,
+      curveBadgeClass,
+      cacheGateClass,
+      curveBadgeText,
+      curveKindText,
+      ledgerCacheText,
+      runCacheLabel,
+      onBidPeriodChange,
+      loadCurveStatus,
+      loadAllCurveStatus,
+      publishCurveVersion,
+      doRollbackCurve,
+      verifyCurveCache,
+      rebuildCurveCache,
       canDispatch,
       canTrade,
       login,

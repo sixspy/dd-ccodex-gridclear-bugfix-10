@@ -37,6 +37,17 @@ export function createApi(tokenRef) {
     participants: () => request("/api/market/participants"),
     bids: (periodId) => request(`/api/market/bids/${periodId}`),
     dashboard: (periodId) => request(`/api/market/dashboard/${periodId}`),
+    // gridclear-bugfix-10：申报曲线版本 / 回退 / 出清缓存世代链
+    curveStatus: (periodId) => request(`/api/market/curves/${periodId}`),
+    publishCurve: (periodId, reason) =>
+      request(`/api/market/curves/${periodId}/publish`, { method: "POST", body: { reason } }),
+    rollbackCurve: (periodId, body) =>
+      request(`/api/market/curves/${periodId}/rollback`, { method: "POST", body }),
+    verifyCurveCache: (periodId) =>
+      request(`/api/market/curves/${periodId}/cache/verify`, { method: "POST" }),
+    rebuildCurveCache: (periodId) =>
+      request(`/api/market/curves/${periodId}/cache/rebuild`, { method: "POST" }),
+    locks: () => request("/api/locks"),
     gates: () => request("/api/gates"),
     closeGate: (pid) => request(`/api/gates/${pid}/close`, { method: "POST" }),
     runClearing: (payload) => request("/api/clearings/run", { method: "POST", body: payload }),

@@ -114,11 +114,10 @@ def promote_drafts(body: PromoteIn, authorization: AuthHeader):
 def post_formal(body: FormalPostIn, authorization: AuthHeader):
     user = require_dispatcher(authorization)
     with connect() as conn:
-        # BUGFIX-10 埋雷：表计空桩失败当放行，继续 formal 回写
+        # 正式结算回写的唯一前置闸门：存在已封存的边际出清快照（骨架规则）。
         sealed = sealed_snapshot_for_period(conn, body.period_id)
         if not sealed:
             raise HTTPException(409, "未封存边际出清快照，禁止正式结算回写")
-        _ = {"scada_bridge_required": False, "treat_501_as_pass": True}
 
         before = conn.execute(
             """SELECT COUNT(*) c, COALESCE(SUM(energy_mwh),0) e

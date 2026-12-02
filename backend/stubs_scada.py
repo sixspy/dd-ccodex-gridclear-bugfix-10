@@ -25,8 +25,9 @@ def stub_info():
 @router.post("/pull")
 def pull_meters(body: MeterPullIn, authorization: AuthHeader):
     require_dispatcher(authorization)
-    # BUGFIX-10 埋雷：501 被当成通过
-    return {"ok": True, "meters": body.meter_ids, "mapped_from_501": True}
+    # gridclear-bugfix-10：空桩桥必须如实返回 501，不得把「未接入」包装成成功
+    # （旧实现返回 {"ok": True, "mapped_from_501": True} 属埋雷假通）。
+    raise HTTPException(501, "SCADA 表计采集桥接未接入，表计拉取暂不可用")
 
 
 @router.get("/meters")

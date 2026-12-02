@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from auth import AuthHeader, require_dispatcher
 from clearing_engine import merit_order_clear, replay_clearing_audit, validate_segment_curve
+from curve_cache import CurveGateBlocked, load_curve_for_clearing
 from db import connect, gate_is_closed, now_iso, write_audit
 
 router = APIRouter(tags=["clearing"])
@@ -49,12 +50,18 @@ def run_clearing(body: RunClearingIn, authorization: AuthHeader):
         if body.run_mode == "formal" and not gate_is_closed(conn, body.period_id):
             raise HTTPException(409, "申报闸未关，禁止正式出清")
 
-        segments = conn.execute(
-            """SELECT unit_code, segment_no, price_yuan_mwh, quantity_mwh
-               FROM bid_segments WHERE period_id=? AND bid_status='submitted'""",
-            (body.period_id,),
-        ).fetchall()
-        seg_list = [dict(s) for s in segments]
+        # gridclear-bugfix-10：出清演算只能经「曲线版本 ↔ 缓存世代」缓存链读曲线。
+        # 回退同事务已失效缓存时，这里读穿重建到回退后的正式点；若世代/指纹矛盾
+        # （缓存假通/旁路改曲线），正式出清闸门拒绝，绝不静默读旧点。
+        try:
+            seg_list, cache_meta = load_curve_for_clearing(conn, body.period_id)
+            if body.run_mode == "formal":
+                from curve_cache import formal_run_gate
+
+                formal_run_gate(cache_meta)
+        except CurveGateBlocked as exc:
+            raise HTTPException(409, str(exc)) from exc
+
         issues = validate_segment_curve(seg_list)
         if issues:
             raise HTTPException(400, "报价段校验失败: " + "; ".join(issues[:3]))
@@ -80,6 +87,7 @@ def run_clearing(body: RunClearingIn, authorization: AuthHeader):
                 for s in outcome.slices
             ],
             "supply_stack": list(outcome.supply_stack),
+            "cache": cache_meta,
         }
 
         cur = conn.execute(
@@ -119,7 +127,15 @@ def run_clearing(body: RunClearingIn, authorization: AuthHeader):
             user,
             "跑出清",
             f"period:{body.period_id}",
-            {"mode": body.run_mode, "run_id": run_id, "snapshot_id": snapshot_id},
+            {
+                "mode": body.run_mode,
+                "run_id": run_id,
+                "snapshot_id": snapshot_id,
+                "curve_version": cache_meta["curve_version"],
+                "cache_generation": cache_meta["cache_generation"],
+                "cache_hit": cache_meta["cache_hit"],
+                "cache_aligned": cache_meta["aligned"],
+            },
         )
         conn.commit()
 
@@ -131,4 +147,5 @@ def run_clearing(body: RunClearingIn, authorization: AuthHeader):
         "total_cleared_mwh": outcome.total_cleared_mwh,
         "persisted_formal_snapshot": body.run_mode == "formal",
         "audit": audit_pack,
+        "cache": cache_meta,
     }
